@@ -121,13 +121,21 @@ type decision struct {
 // NewServerSession starts a session with a document at the given revision. The
 // model must use the server clock: create it with crdt.NewServerModel, or decode
 // a snapshot with crdt.SessionServer as session ID. The session takes ownership.
+//
+// It fails with observe.ErrTooComplex if just reading the document could exhaust
+// the memory, see observe.PathIndex.Check. Documents that a session has produced
+// always pass.
 func NewServerSession(m *crdt.Model, rev uint64) (*ServerSession, error) {
 	if m.Clock.SessionID != crdt.SessionServer {
 		return nil, fmt.Errorf("sync: model belongs to session %d instead of the server", m.Clock.SessionID)
 	}
+	index := observe.NewPathIndex(m)
+	if err := index.Check(); err != nil {
+		return nil, fmt.Errorf("sync: document: %w", err)
+	}
 	return &ServerSession{
 		doc:     crdt.NewDocumentFromModel(m),
-		index:   observe.NewPathIndex(m),
+		index:   index,
 		rev:     rev,
 		decided: make(map[crdt.ID]decision),
 	}, nil
