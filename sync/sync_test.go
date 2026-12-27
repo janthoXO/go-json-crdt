@@ -3,6 +3,7 @@ package sync
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -42,7 +43,7 @@ func newServer(fields ...string) (*ServerSession, map[string]crdt.ID) {
 
 func connect(s *ServerSession, session uint64) *ClientSession {
 	m, rev := s.Snapshot()
-	return NewClientSession(session, m, rev)
+	return must(NewClientSession(session, m, rev))
 }
 
 func text(id crdt.ID, offset, del int, insert string) func(tx *crdt.Tx) error {
@@ -340,7 +341,7 @@ func TestSnapshotKeepsNodesInUse(t *testing.T) {
 	raw := must(crdt.MarshalModelVerbose(m))
 	decode := func() *crdt.Model { return must(crdt.UnmarshalModelVerbose(raw, crdt.SessionServer)) }
 	restarted := must(NewServerSession(decode(), rev))
-	b := NewClientSession(sid+1, decode(), rev)
+	b := must(NewClientSession(sid+1, decode(), rev))
 
 	root := m.Root.Value
 	link := a.mustEdit(func(tx *crdt.Tx) error {
@@ -368,12 +369,14 @@ func TestSubmitRejectsMalformedPatches(t *testing.T) {
 		"system session": crdt.NewPatch(crdt.NewID(crdt.SessionSystem, 100), op()),
 		"huge session":   crdt.NewPatch(crdt.NewID(1<<53, 100), op()),
 		"exhausts clock": crdt.NewPatch(crdt.NewID(sid, 1<<52), op()),
-		"endless nop":    crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.NopOp(1 << 62)}),
+		"endless nop":    crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.NopOp(math.MaxInt)}),
 		"too many ops":   crdt.NewPatch(crdt.NewID(sid, 100), slices.Repeat([]crdt.Operation{crdt.InsStrOp(id["x"], id["x"], "")}, maxOps+1)),
 		"too many spans": crdt.NewPatch(crdt.NewID(sid, 100), slices.Repeat([]crdt.Operation{
 			crdt.DelOp(id["x"], make([]crdt.IDSpan, maxItems/2))}, 3)),
-		"too many entries":   crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.InsObjOp(id["x"], make([]crdt.ObjEntry, maxItems+1))}),
-		"huge span":          crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.DelOp(id["x"], []crdt.IDSpan{{ID: crdt.NewID(sid+1, 1), Length: maxLead + 1}})}),
+		"too many entries": crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.InsObjOp(id["x"], make([]crdt.ObjEntry, maxItems+1))}),
+		"too many elements": crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{
+			crdt.NewArrOp(), crdt.InsArrOp(crdt.NewID(sid, 100), crdt.NewID(sid, 100), slices.Repeat([]crdt.ID{id["x"]}, maxItems+1))}),
+		"huge span":          crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.DelOp(id["x"], []crdt.IDSpan{{ID: crdt.NewID(sid+1, 1), Length: math.MaxInt}})}),
 		"span after the end": crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.DelOp(id["x"], []crdt.IDSpan{{ID: crdt.NewID(sid+1, 1<<53), Length: 1}})}),
 		"negative span":      crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{crdt.DelOp(id["x"], []crdt.IDSpan{{ID: crdt.NewID(sid+1, 1), Length: -1}})}),
 		"deep constant":      crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{{Op: crdt.OpNewCon, ID: crdt.NewID(sid, 100), Value: nested(maxNesting + 1)}}),
@@ -574,6 +577,43 @@ func TestResync(t *testing.T) {
 }
 
 // The snapshot was requested because of a gap that has closed by itself.
+// A few hundred bytes whose view would have 2^40 entries.
+func TestViewBombsAreRefused(t *testing.T) {
+	doc := crdt.NewDocument(sid)
+	must(doc.Transaction(func(tx *crdt.Tx) error {
+		node := tx.Obj()
+		tx.SetVal(crdt.ZeroID, node)
+		for range 40 {
+			next := tx.Obj()
+			tx.SetObj(node, []crdt.ObjEntry{{Key: "a", Value: next}, {Key: "b", Value: next}})
+			node = next
+		}
+		return nil
+	}))
+	for _, codec := range []crdt.ModelCodec{crdt.SpecBinaryModelCodec{}, crdt.SpecCompactModelCodec{}, crdt.VerboseJSONModelCodec{}} {
+		bomb := func() *crdt.Model {
+			return must(codec.Decode(must(codec.Encode(doc.Model())), crdt.SessionServer))
+		}
+		if _, err := NewServerSession(bomb(), 1); !errors.Is(err, observe.ErrTooComplex) {
+			t.Errorf("%T: server: got %v", codec, err)
+		}
+		if _, err := NewClientSession(sid+1, bomb(), 1); !errors.Is(err, observe.ErrTooComplex) {
+			t.Errorf("%T: client: got %v", codec, err)
+		}
+		server, id := newServer("x")
+		c := connect(server, sid+1)
+		p := c.mustEdit(text(id["x"], 0, 0, "unsent"))
+		before, rev := c.View(), c.Rev()
+		if err := c.Resync(bomb(), rev+1); !errors.Is(err, observe.ErrTooComplex) {
+			t.Errorf("%T: resync: got %v", codec, err)
+		}
+		if !reflect.DeepEqual(c.View(), before) || c.Rev() != rev || len(c.Pending()) != 1 {
+			t.Errorf("%T: failed resync changed the client: %v at %d", codec, c.View(), c.Rev())
+		}
+		must(c.Receive(must(submitTo(server, p, nil))))
+	}
+}
+
 func TestResyncIgnoresOldSnapshot(t *testing.T) {
 	server, id := newServer("x")
 	a, b := connect(server, sid), connect(server, sid+1)
@@ -708,6 +748,68 @@ func TestCheckDependencies(t *testing.T) {
 		err := CheckDependencies(doc.Model(), crdt.NewPatch(crdt.NewID(sid+1, 100), []crdt.Operation{tc.op}))
 		if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, ErrMissingDependency) {
 			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
+// A patch that has been applied already inserts elements that exist. They must not
+// be counted twice, and so make up for others that are missing.
+func TestCheckDependenciesCountsElementsOnce(t *testing.T) {
+	doc := crdt.NewDocument(sid)
+	strID, _, _ := doc.SetRootStr()
+	insert := crdt.InsStrOp(strID, strID, "abc")
+	id := crdt.NewID(sid+1, 100)
+	if err := doc.ApplyPatch(crdt.NewPatch(id, []crdt.Operation{insert})); err != nil {
+		t.Fatal(err)
+	}
+	own, missing := crdt.IDSpan{ID: id, Length: 3}, crdt.IDSpan{ID: crdt.NewID(sid+2, 50), Length: 3}
+	for range 6 { // later lookups in the same node work differently
+		p := crdt.NewPatch(id, []crdt.Operation{insert})
+		for range 5 {
+			p = crdt.NewPatch(id, append(p.Ops, crdt.DelOp(strID, []crdt.IDSpan{own})))
+		}
+		if err := CheckDependencies(doc.Model(), p); err != nil {
+			t.Errorf("got %v", err)
+		}
+	}
+	for _, spans := range [][]crdt.IDSpan{
+		{own, missing},
+		{{ID: id, Length: 6}},                    // starts with what exists
+		{{ID: crdt.NewID(sid+1, 97), Length: 6}}, // ends with it
+		{{ID: crdt.NewID(sid+1, 98), Length: 7}}, // around it
+		{{ID: missing.ID, Length: math.MaxInt}, {ID: missing.ID.Tick(1 << 63), Length: math.MaxInt}, own}, // overflows
+	} {
+		for repeat := range 6 {
+			ops := []crdt.Operation{insert}
+			for range repeat {
+				ops = append(ops, crdt.DelOp(strID, []crdt.IDSpan{own}))
+			}
+			p := crdt.NewPatch(id, append(ops, crdt.DelOp(strID, spans)))
+			if err := CheckDependencies(doc.Model(), p); !errors.Is(err, ErrMissingDependency) {
+				t.Errorf("%v after %d deletes: got %v", spans, repeat, err)
+			}
+		}
+	}
+}
+
+// An unknown operation will never be valid, so waiting for its dependencies or
+// remembering a decision about it would be wrong.
+func TestUnknownOperations(t *testing.T) {
+	for _, op := range []crdt.OpType{-1, 7, 8, 18, 1000} {
+		server, _ := newServer("x")
+		bad := crdt.NewPatch(crdt.NewID(sid, 100), []crdt.Operation{{Op: op, Node: crdt.NewID(sid+5, 5)}})
+		if _, err := submitTo(server, bad, nil); !errors.Is(err, ErrRejected) || !errors.Is(err, ErrInvalidPatch) {
+			t.Errorf("%d: got %v", op, err)
+		}
+		if len(server.decided) != 0 {
+			t.Errorf("%d: remembered %v", op, server.decided)
+		}
+		if err := CheckDependencies(server.doc.Model(), bad); !errors.Is(err, ErrInvalidPatch) || errors.Is(err, ErrMissingDependency) {
+			t.Errorf("%d: got %v", op, err)
+		}
+		b := NewCausalBuffer(crdt.NewModel(sid+1), nil)
+		if _, err := b.Apply(bad); !errors.Is(err, ErrInvalidPatch) || b.Held() != 0 {
+			t.Errorf("%d: got %v, holds %d", op, err, b.Held())
 		}
 	}
 }

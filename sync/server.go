@@ -62,7 +62,8 @@ const (
 	// single patch could use up the numbers of the whole document.
 	maxLead = 1 << 32
 	// maxOps and maxItems limit what takes work without using up sequence
-	// numbers: operations, and the spans and entries inside of them.
+	// numbers, or a lot in relation to them: operations, and the spans, entries and
+	// array elements inside of them.
 	maxOps   = 1 << 16
 	maxItems = 1 << 16
 	// maxNesting is for constants; observe limits how deeply nodes are nested.
@@ -120,13 +121,21 @@ type decision struct {
 // NewServerSession starts a session with a document at the given revision. The
 // model must use the server clock: create it with crdt.NewServerModel, or decode
 // a snapshot with crdt.SessionServer as session ID. The session takes ownership.
+//
+// It fails with observe.ErrTooComplex if just reading the document could exhaust
+// the memory, see observe.PathIndex.Check. Documents that a session has produced
+// always pass.
 func NewServerSession(m *crdt.Model, rev uint64) (*ServerSession, error) {
 	if m.Clock.SessionID != crdt.SessionServer {
 		return nil, fmt.Errorf("sync: model belongs to session %d instead of the server", m.Clock.SessionID)
 	}
+	index := observe.NewPathIndex(m)
+	if err := index.Check(); err != nil {
+		return nil, fmt.Errorf("sync: document: %w", err)
+	}
 	return &ServerSession{
 		doc:     crdt.NewDocumentFromModel(m),
-		index:   observe.NewPathIndex(m),
+		index:   index,
 		rev:     rev,
 		decided: make(map[crdt.ID]decision),
 	}, nil
@@ -180,9 +189,6 @@ func (s *ServerSession) Edit(fn func(tx *crdt.Tx) error, policy Policy, persist 
 
 // commit changes the session only after nothing can fail anymore.
 func (s *ServerSession) commit(p *crdt.Patch, policy Policy, persist Persist) (Commit, error) {
-	if err := p.Validate(); err != nil {
-		return Commit{}, fmt.Errorf("%w: %w: %w", ErrRejected, ErrInvalidPatch, err)
-	}
 	paths, err := s.index.InspectPatch(p)
 	if err != nil {
 		return Commit{}, fmt.Errorf("%w: %w", ErrRejected, err)
@@ -211,7 +217,10 @@ func (s *ServerSession) commit(p *crdt.Patch, policy Policy, persist Persist) (C
 
 // validate checks what Model.Apply takes for granted.
 func (s *ServerSession) validate(sessionID uint64, p *crdt.Patch) error {
-	if p == nil || len(p.Ops) == 0 {
+	if err := p.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPatch, err)
+	}
+	if len(p.Ops) == 0 {
 		return fmt.Errorf("%w: no operations", ErrInvalidPatch)
 	}
 	if p.ID.SessionID < crdt.MinSessionID || p.ID.SessionID > maxSeq {
@@ -232,11 +241,11 @@ func (s *ServerSession) validate(sessionID uint64, p *crdt.Patch) error {
 	next, items := p.ID, 0
 	for i := range p.Ops {
 		op := &p.Ops[i]
-		if items += len(op.Spans) + len(op.ObjEntries) + len(op.VecEntries); items > maxItems {
-			return fmt.Errorf("%w: too many spans or entries", ErrInvalidPatch)
+		if items += len(op.Spans) + len(op.ObjEntries) + len(op.VecEntries) + len(op.ArrData); items > maxItems {
+			return fmt.Errorf("%w: too many spans, entries or elements", ErrInvalidPatch)
 		}
 		for _, s := range op.Spans {
-			if s.Length < 0 || s.Length > maxLead || s.ID.Seq > maxSeq {
+			if s.Length < 0 || uint64(s.Length) > maxLead || s.ID.Seq > maxSeq {
 				return fmt.Errorf("%w: timespan %v of length %d", ErrInvalidPatch, s.ID, s.Length)
 			}
 		}

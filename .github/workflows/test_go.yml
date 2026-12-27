@@ -24,6 +24,8 @@ jobs:
         run: go test ./... -json > TestResults.json
       - name: Build for browsers and report size and speed
         run: ./wasm/build.sh && node wasm/bench.mjs
+      - name: Check that it compiles for 32-bit platforms
+        run: GOARCH=386 go vet ./...
       - name: Upload Go test results
         uses: actions/upload-artifact@v7
         with:

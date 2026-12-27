@@ -106,11 +106,15 @@ func create(args []js.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	client, err := sync.NewClientSession(id, m, uint64(args[2].Float()))
+	if err != nil {
+		return nil, err
+	}
 	ttl := min(args[3].Float(), 1e12) // may be Infinity
 	lastID++
 	sessions[lastID] = &session{
 		id:       id,
-		client:   sync.NewClientSession(id, m, uint64(args[2].Float())),
+		client:   client,
 		presence: presence.NewStore(time.Duration(ttl) * time.Millisecond),
 	}
 	return lastID, nil

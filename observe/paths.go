@@ -218,7 +218,7 @@ func (x *PathIndex) InspectPatch(p *crdt.Patch) ([]Path, error) {
 			links[op.Node] = append(links[op.Node], child)
 		})
 	}
-	if err := x.checkComplexity(links); err != nil {
+	if err := x.checkComplexity(links, x.pathCounter()); err != nil {
 		return nil, err
 	}
 
@@ -292,13 +292,28 @@ func (x *PathIndex) InspectPatch(p *crdt.Patch) ([]Path, error) {
 	return slices.CompactFunc(out, func(a, b Path) bool { return slices.Equal(a, b) }), nil
 }
 
+// Check returns ErrTooComplex if the JSON view of the document would be vastly
+// larger than the document, or nested so deeply that reading it could overflow
+// the stack. A few hundred bytes are enough for that, so call it before anything
+// else, View in particular, after decoding a model from an untrusted source.
+// InspectPatch keeps documents within the same limits.
+func (x *PathIndex) Check() error {
+	// As if the root was only linked now.
+	links := map[crdt.ID][]crdt.ID{crdt.ZeroID: {x.model.Root.Value}}
+	return x.checkComplexity(links, func(crdt.ID) int { return 0 })
+}
+
 // checkComplexity follows the references that a patch adds to visible nodes, and
 // returns ErrTooComplex if anything below them would exceed the limits. This
 // matters for nodes created earlier: as long as they were not linked, nobody
 // could tell where they would end up.
-func (x *PathIndex) checkComplexity(links map[crdt.ID][]crdt.ID) error {
+//
+// existing returns the number of paths to a node that there are already.
+// Otherwise the limit could be passed by adding a few paths at a time, and Check
+// would then refuse to load the document.
+func (x *PathIndex) checkComplexity(links map[crdt.ID][]crdt.ID, existing func(crdt.ID) int) error {
 	before := x.resolver()
-	ways, depth := make(map[crdt.ID]int), make(map[crdt.ID]int)
+	ways, depth := make(map[crdt.ID]int), make(map[crdt.ID]int) // ways are the added paths
 	reachable := make(map[crdt.ID]bool)
 	var stack []crdt.ID
 	visit := func(child crdt.ID, w, d int) {
@@ -334,12 +349,46 @@ func (x *PathIndex) checkComplexity(links map[crdt.ID][]crdt.ID) error {
 	}
 	slices.SortFunc(order, crdt.ID.Compare)
 	for _, id := range order {
-		if ways[id] > maxPaths || depth[id] > maxDepth {
+		if ways[id]+existing(id) > maxPaths || depth[id] > maxDepth {
 			return ErrTooComplex
 		}
 		x.eachChild(id, links, func(child crdt.ID) { visit(child, ways[id], depth[id]+1) })
 	}
 	return nil
+}
+
+// pathCounter returns a function that counts the paths to a node, up to a little
+// more than maxPaths. It reads every node only once, unlike resolver.
+func (x *PathIndex) pathCounter() func(crdt.ID) int {
+	references := make(map[crdt.ID]map[crdt.ID]int) // parent -> child -> how often
+	counts := map[crdt.ID]int{crdt.ZeroID: 1}
+	var count func(id crdt.ID) int
+	count = func(id crdt.ID) int {
+		if n, ok := counts[id]; ok {
+			return n
+		}
+		counts[id] = 0 // references cannot form cycles, but do not rely on it
+		n := 0
+		for _, parent := range x.parents[id] {
+			above := count(parent)
+			if above == 0 {
+				continue
+			}
+			children := references[parent]
+			if children == nil {
+				children = make(map[crdt.ID]int)
+				references[parent] = children
+				if parent.IsZero() {
+					children[x.model.Root.Value]++
+				}
+				x.eachChild(parent, nil, func(child crdt.ID) { children[child]++ })
+			}
+			n = min(n+above*min(children[id], maxPaths+1), maxPaths+1)
+		}
+		counts[id] = n
+		return n
+	}
+	return count
 }
 
 // eachChild calls fn for every current reference in a node, and every added one.
