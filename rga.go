@@ -210,9 +210,9 @@ type IDSpan struct {
 	Length int
 }
 
-// normalizeSpans returns the same set of IDs as the fewest possible spans,
+// NormalizeSpans returns the same set of IDs as the fewest possible spans,
 // sorted by session and sequence number.
-func normalizeSpans(spans []IDSpan) []IDSpan {
+func NormalizeSpans(spans []IDSpan) []IDSpan {
 	sorted := make([]IDSpan, 0, len(spans))
 	for _, s := range spans {
 		if s.Length > 0 {
@@ -239,7 +239,7 @@ func normalizeSpans(spans []IDSpan) []IDSpan {
 // session can insert later text before its earlier text), so each chunk is
 // intersected with the spans independently.
 func rgaDelete[T any](chunks []*RGAChunk[T], spans []IDSpan) []*RGAChunk[T] {
-	spans = normalizeSpans(spans)
+	spans = NormalizeSpans(spans)
 	remaining := 0 // covered elements not seen yet
 	for _, s := range spans {
 		remaining += s.Length
@@ -321,5 +321,5 @@ func rgaResolveRange[T any](nodeID ID, chunks []*RGAChunk[T], offset, length int
 	if offset > 0 || length > 0 {
 		return ZeroID, nil, ErrOffsetOutOfRange
 	}
-	return ref, normalizeSpans(spans), nil
+	return ref, NormalizeSpans(spans), nil
 }
